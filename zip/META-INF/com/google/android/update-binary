@@ -1,0 +1,322 @@
+#!/sbin/sh
+# AppInstFlasher - pick APKs on a touch screen menu and install them from recovery.
+OUTFD=$2
+ZIP=$3
+T=/tmp/appinstflasher
+TAB=$(printf '\t')
+umask 022
+
+ui()   { echo "ui_print $1" >> "/proc/self/fd/$OUTFD"; echo "ui_print" >> "/proc/self/fd/$OUTFD"; echo "$1" >&2; }
+prog() { echo "set_progress $1" >> "/proc/self/fd/$OUTFD"; }
+
+rm -rf "$T"
+mkdir -p "$T/mnt" || exit 1
+exec 2>"$T/log"
+
+MOUNTED= REMOUNTED= REC=
+finish() {
+    sync
+    [ -n "$MOUNTED" ] && umount "$MOUNTED" 2>/dev/null
+    [ -n "$REMOUNTED" ] && mount -o remount,ro "$REMOUNTED" 2>/dev/null
+    [ -n "$REC" ] && kill -CONT "$REC" 2>/dev/null
+    cp "$T/log" "${ZIP%/*}/AppInstFlasher.log" 2>/dev/null
+    [ -z "$(grep " $T/" /proc/mounts)" ] && rm -rf "$T"
+    exit "$1"
+}
+die() { ui " "; ui "ERROR: $1"; shift; for l in "$@"; do ui "$l"; done; finish 1; }
+
+ui "============================"
+ui "       AppInstFlasher"
+ui "============================"
+
+# ---- helper program ---------------------------------------------------------
+# Exact names only: some recoveries have an unzip without wildcards.
+for f in aif/font.ttf config.txt aif/arm64/aif aif/arm/aif aif/x86_64/aif; do
+    unzip -o "$ZIP" "$f" -d "$T" >/dev/null 2>&1
+done
+
+find_recovery() {
+    p=$PPID
+    while [ -n "$p" ] && [ "$p" -gt 1 ]; do
+        case $(readlink "/proc/$p/exe") in */recovery) echo "$p"; return ;; esac
+        p=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$p/status")
+    done
+    set -- $(pidof recovery)
+    echo "$1"
+}
+REC=$(find_recovery)
+
+AIF=
+for a in arm64 arm x86_64; do
+    b=$T/aif/$a/aif
+    chmod 755 "$b" 2>/dev/null
+    "$b" probe 2>/dev/null || continue
+    [ -z "$AIF" ] && AIF=$b
+    # prefer the build with the same bitness as recovery
+    bits=$("$b" bits "/proc/$REC/exe" 2>/dev/null)
+    case $a$bits in arm32|arm6464|x86_6464) AIF=$b; break ;; esac
+done
+[ -n "$AIF" ] || die "This CPU is not supported."
+echo "helper: $AIF, recovery pid: $REC, kernel: $(uname -r)" >&2
+
+cfg() {
+    v=$(tr -d '\r' < "$T/config.txt" 2>/dev/null | sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\([A-Za-z0-9]*\).*/\1/p" | tail -n 1)
+    echo "${v:-$2}"
+}
+
+N=$("$AIF" count "$ZIP")
+[ "${N:-0}" -gt 0 ] || die "No APK files in this ZIP." "Put them in the 'apk' folder and pack it again."
+ui "Found $N app(s)."
+
+# ---- menu -------------------------------------------------------------------
+rc=11
+if [ "$(cfg mode auto)" != text ]; then
+    case $(cfg colors auto) in rgb) col=1 ;; bgr) col=2 ;; *) col=0 ;; esac
+    ui "Opening menu..."
+    sleep 1
+    "$AIF" menu "$ZIP" "${REC:-0}" "$T/aif/font.ttf" "$(cfg rotation 0)" "$col" "$T/list"
+    rc=$?
+    echo "menu exit: $rc" >&2
+fi
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ] && [ "$rc" -ne 10 ]; then
+    "$AIF" text "$ZIP" "$OUTFD" "$T/list"
+    rc=$?
+fi
+case $rc in
+    0) MODE=user ;;
+    1) MODE=system ;;
+    10) ui " "; ui "Cancelled. Nothing was changed."; finish 0 ;;
+    *) die "Could not open the menu on this device." ;;
+esac
+
+# ---- shared install helpers -------------------------------------------------
+OK=0 BAD=0 QUEUED=0 SKIP=0 I=0
+TOTAL=$(grep -c . "$T/list")
+SUM=0                                   # KiB
+while IFS="$TAB" read -r _ size _; do SUM=$((SUM + size / 1024 + 1)); done < "$T/list"
+
+label() { chcon "$1" "$2" 2>/dev/null || echo "chcon failed: $2" >&2; }
+label_tree() { chcon -R "$1" "$2" 2>/dev/null || echo "chcon failed: $2" >&2; }
+has_root() { [ -d /data/adb/magisk ] || [ -d /data/adb/ksu ] || [ -d /data/adb/ap ]; }
+
+next() {
+    pct=$((I * 100 / TOTAL))
+    I=$((I + 1))
+    [ "$pct" -lt 10 ] && pct=0$pct
+    prog "0.$pct"
+    ui "[$I/$TOTAL] $1"
+}
+
+# Extracts entry $1 into folder $2 as "new.apk" and sets PKG.
+fetch() {
+    PKG=
+    if ! "$AIF" extract "$ZIP" "$1" "$2/new.apk"; then
+        ui "   FAILED: cannot unpack (damaged or no space)"; return 1
+    fi
+    PKG=$("$AIF" pkg "$2/new.apk")
+    if [ -z "$PKG" ]; then
+        rm -f "$2/new.apk"
+        ui "   FAILED: not a complete APK"; return 1
+    fi
+}
+
+seen() { grep -qxF "$1" "$T/seen" 2>/dev/null && return 0; echo "$1" >> "$T/seen"; return 1; }
+
+mount_data() {
+    grep -q ' /data ' /proc/mounts || mount /data 2>/dev/null
+    grep -q ' /data ' /proc/mounts
+}
+
+# ---- Install as User --------------------------------------------------------
+# Android's package manager scans /data/app at boot and registers packages it
+# does not know yet. Packages it does know must go through "pm install", which
+# only a root manager's boot script can do for us.
+write_boot_script() {
+    mkdir -p /data/adb/service.d
+    cat > /data/adb/service.d/appinstflasher.sh <<'EOS'
+#!/system/bin/sh
+# Created by AppInstFlasher. Installs queued APKs once, then removes itself.
+Q=/data/adb/appinstflasher
+L=/data/local/tmp/AppInstFlasher.log
+until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 3; done
+sleep 10
+echo "AppInstFlasher $(date)" > $L
+for f in $Q/*.apk; do
+    [ -f "$f" ] || continue
+    t=/data/local/tmp/aif_install.apk
+    cp "$f" $t; chmod 644 $t; chcon u:object_r:shell_data_file:s0 $t
+    r=$(pm install -r $t 2>&1)
+    case $r in *DEPRECATED_SDK*) r=$(pm install -r --bypass-low-target-sdk-block $t 2>&1) ;; esac
+    echo "${f##*/}: $r" >> $L
+    rm -f $t
+done
+rm -rf $Q
+rm -f /data/adb/service.d/appinstflasher.sh
+EOS
+    chmod 755 /data/adb/service.d/appinstflasher.sh
+}
+
+install_user() {
+    mount_data || die "Cannot mount Data." "Unlock or decrypt it in recovery first."
+    # Never create /data/app ourselves: Android must do it on first boot with
+    # its encryption policy, otherwise the phone falls back into recovery.
+    [ -d /data/app ] || die "Android has not set up Data yet." \
+        "Start the new ROM once, then come back to" "recovery and flash this ZIP again."
+    W=/data/app/.appinstflasher
+    rm -rf "$W"
+    mkdir "$W" 2>/dev/null && touch "$W/t" 2>/dev/null || {
+        rm -rf "$W"; die "Data is encrypted or read-only." "Unlock it in recovery (PIN/pattern) and try again."; }
+    free=$("$AIF" free /data)
+    [ "${free:-0}" -gt $((SUM + 102400)) ] || { rm -rf "$W"; die "Not enough space on Data." "Need $((SUM / 1024 + 100)) MB, free $((free / 1024)) MB."; }
+
+    while IFS="$TAB" read -r idx size name; do
+        next "$name"
+        fetch "$idx" "$W" || { BAD=$((BAD + 1)); continue; }
+        if seen "$PKG"; then
+            ui "   Skipped: same app selected twice"; rm -f "$W/new.apk"; SKIP=$((SKIP + 1)); continue
+        fi
+        if grep -q "^$PKG " /data/system/packages.list 2>/dev/null; then
+            if has_root; then
+                mkdir -p /data/adb/appinstflasher && mv "$W/new.apk" "/data/adb/appinstflasher/$PKG.apk" || {
+                    ui "   FAILED: cannot queue update"; BAD=$((BAD + 1)); continue; }
+                ui "   Already installed: update queued"
+                QUEUED=$((QUEUED + 1))
+            else
+                rm -f "$W/new.apk"
+                ui "   Skipped: already installed"; SKIP=$((SKIP + 1))
+            fi
+            continue
+        fi
+        D=/data/app/$PKG-aif
+        rm -rf "$D"
+        if mkdir "$D" && mv "$W/new.apk" "$D/base.apk"; then
+            chown -R 1000:1000 "$D"; chmod 755 "$D"; chmod 644 "$D/base.apk"
+            label_tree u:object_r:apk_data_file:s0 "$D"
+            OK=$((OK + 1))
+        else
+            rm -rf "$D"; ui "   FAILED: cannot write"; BAD=$((BAD + 1))
+        fi
+    done < "$T/list"
+    rm -rf "$W"
+    [ "$QUEUED" -gt 0 ] && write_boot_script
+}
+
+# ---- Install as System ------------------------------------------------------
+SLOT=$(getprop ro.boot.slot_suffix)
+[ -n "$SLOT" ] || { SLOT=$(getprop ro.boot.slot); [ -n "$SLOT" ] && SLOT=_$SLOT; }
+
+block_of() {
+    for d in /dev/block/mapper /dev/block/by-name /dev/block/bootdevice/by-name /dev/block/platform/*/by-name /dev/block/platform/*/*/by-name; do
+        for n in "$1$SLOT" "$1"; do [ -e "$d/$n" ] && { echo "$d/$n"; return 0; }; done
+    done
+    return 1
+}
+
+# With verified boot active, touching a system partition means a boot loop.
+verity_on() {
+    [ "$(cfg force_system 0)" = 1 ] && return 1
+    v=$(block_of vbmeta) && "$AIF" verity "$v"
+}
+
+writable() { touch "$1/.aif" 2>/dev/null && rm -f "$1/.aif"; }
+
+# Finds a writable system-like partition with enough room; sets ROOT.
+open_system() {
+    if verity_on; then echo "verity active, leaving partitions alone" >&2; return 1; fi
+    for part in system product system_ext; do
+        dev=$(block_of "$part") || continue
+        real=$(readlink -f "$dev")
+        M=
+        while read -r d m _; do
+            [ "$(readlink -f "$d")" = "$real" ] && { M=$m; break; }
+        done < /proc/mounts
+        MOUNTED= REMOUNTED=
+        if [ -n "$M" ]; then
+            mount -o remount,rw "$M" 2>/dev/null && REMOUNTED=$M
+        else
+            M=$T/mnt
+            blockdev --setrw "$real" 2>/dev/null
+            mount -t ext4 -o rw "$dev" "$M" 2>/dev/null || mount -o rw "$dev" "$M" 2>/dev/null || { echo "$part: cannot mount rw" >&2; continue; }
+            MOUNTED=$M
+        fi
+        ROOT=$M
+        [ "$part" = system ] && [ -f "$M/system/build.prop" ] && ROOT=$M/system
+        free=$("$AIF" free "$M")
+        echo "$part: $dev at $M, free ${free} KiB, need $NEED" >&2
+        if [ -d "$ROOT" ] && writable "$ROOT" && [ "${free:-0}" -gt "$NEED" ]; then
+            ui "Target: $part partition ${SLOT:+(slot ${SLOT#_})}"
+            return 0
+        fi
+        [ -n "$MOUNTED" ] && umount "$MOUNTED"
+        [ -n "$REMOUNTED" ] && mount -o remount,ro "$REMOUNTED" 2>/dev/null
+        MOUNTED= REMOUNTED=
+    done
+    return 1
+}
+
+install_system() {
+    NEED=$((SUM * 2 + 10240))           # native libraries get unpacked next to the APK
+    ABIS=$(getprop ro.product.cpu.abilist)
+    [ -n "$ABIS" ] || ABIS=$(getprop ro.product.cpu.abi)
+    MODULE=
+    if ! open_system; then
+        mount_data
+        if has_root && [ -d /data/adb/modules ] && writable /data/adb/modules; then
+            free=$("$AIF" free /data)
+            [ "${free:-0}" -gt "$NEED" ] || die "Not enough space on Data."
+            ui "System is read-only or full:"
+            ui "using a Magisk/KernelSU module."
+            MODULE=/data/adb/modules/appinstflasher
+            ROOT=$MODULE/system
+            mkdir -p "$ROOT"
+            rm -f "$MODULE/remove" "$MODULE/disable"
+            printf 'id=appinstflasher\nname=AppInstFlasher\nversion=1.0\nversionCode=1\nauthor=AppInstFlasher\ndescription=System apps added from recovery. Remove the module to uninstall them.\n' > "$MODULE/module.prop"
+        else
+            die "The system partition cannot be modified." "It is read-only, full or protected (verity)," "and no Magisk/KernelSU was found." "Use 'Install as User' instead."
+        fi
+    fi
+    mkdir -p "$ROOT/app"
+    W=$ROOT/app/.appinstflasher
+    rm -rf "$W"; mkdir -p "$W"
+    while IFS="$TAB" read -r idx size name; do
+        next "$name"
+        fetch "$idx" "$W" || { BAD=$((BAD + 1)); continue; }
+        if seen "$PKG"; then
+            ui "   Skipped: same app selected twice"; rm -f "$W/new.apk"; SKIP=$((SKIP + 1)); continue
+        fi
+        D=$ROOT/app/$PKG
+        rm -rf "$D"
+        r=1
+        if mkdir "$D" && mv "$W/new.apk" "$D/$PKG.apk"; then
+            "$AIF" libs "$D/$PKG.apk" "$ABIS" "$D"; r=$?
+        fi
+        if [ "$r" -ne 0 ]; then
+            rm -rf "$D"
+            [ "$r" -eq 2 ] && ui "   FAILED: app does not support this CPU" || ui "   FAILED: cannot write"
+            BAD=$((BAD + 1)); continue
+        fi
+        chown -R 0:0 "$D"
+        find "$D" -type d -exec chmod 755 {} \;
+        find "$D" -type f -exec chmod 644 {} \;
+        label_tree u:object_r:system_file:s0 "$D"
+        OK=$((OK + 1))
+    done < "$T/list"
+    rm -rf "$W"
+    chmod 755 "$ROOT/app"
+    if [ -n "$MODULE" ]; then
+        chmod 755 "$MODULE" "$ROOT"
+        chmod 644 "$MODULE/module.prop"
+        label_tree u:object_r:system_file:s0 "$MODULE"
+    fi
+}
+
+ui " "
+ui "Installing $TOTAL app(s) as $MODE..."
+install_$MODE
+prog 1.0
+ui " "
+[ "$OK" -gt 0 ]     && ui "Done: $OK app(s). They appear after reboot."
+[ "$QUEUED" -gt 0 ] && ui "Queued: $QUEUED update(s), needs active root."
+[ "$SKIP" -gt 0 ]   && ui "Skipped: $SKIP"
+[ "$BAD" -gt 0 ]    && { ui "Failed: $BAD"; finish 1; }
+finish 0

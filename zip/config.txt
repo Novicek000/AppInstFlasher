@@ -1,0 +1,13 @@
+# AppInstFlasher settings. The defaults are fine for most phones.
+
+# auto = touch menu, text = volume keys only
+mode=auto
+
+# Turn the menu if it shows up sideways: 0, 90, 180, 270
+rotation=0
+
+# If the blue bar looks orange, try rgb or bgr
+colors=auto
+
+# 1 = write to System even if verified boot is active. CAN CAUSE A BOOT LOOP.
+force_system=0

@@ -1,0 +1,2 @@
+Put your .apk files in this folder, then pack the ZIP again.
+Split packages (.apks, .xapk, .apkm) are not supported.
